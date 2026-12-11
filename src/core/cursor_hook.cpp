@@ -60,6 +60,21 @@ HCURSOR GetBusyCursor() {
     return s_busyCursor;
 }
 
+// Is the spinner what's actually on screen right now? GetCursor() can't
+// answer that: it reports what THIS thread last asked for, which stays the
+// spinner even after the pointer has visited another window and come back
+// wearing that window's arrow. GetCursorInfo() reports the cursor really
+// being drawn, whoever set it. For an animated cursor it returns the handle
+// passed to SetCursor, not the current frame's, so a plain compare works.
+bool BusyCursorOnScreen(HCURSOR busyCursor) {
+    CURSORINFO ci = {};
+    ci.cbSize = sizeof(ci);
+    if (!GetCursorInfo(&ci)) {
+        return true; // can't tell - leave it alone rather than restart the animation
+    }
+    return ci.hCursor == busyCursor;
+}
+
 } // namespace
 
 volatile LONG CursorHook::s_setCursorMessages = 0;
@@ -103,68 +118,73 @@ void CursorHook::NudgeCursor() {
 }
 
 LRESULT CALLBACK CursorHook::HookedWndProc(HWND hWnd, UINT uMsg, WPARAM wParam, LPARAM lParam) {
-    // Edge-triggered application flag, ported from S3MM's own
-    // imgui_manager.cpp: Win32 restarts an animated (.ani) cursor's
-    // playback from frame 0 every time SetCursor() is called, even with the
-    // same handle - so this is only set true once per stall, on the
-    // transition into it, not on every WM_SETCURSOR (which fires
-    // constantly, at minimum on every mouse move). That earlier bug (in
-    // S3MM) made the spinner visibly stutter/restart instead of playing
-    // smoothly.
-    static bool s_cursorAppliedThisStall = false;
+    // Whether we put the spinner up for the current stall, and so owe the
+    // game its cursor back when the stall ends.
+    static bool s_holdingBusyCursor = false;
+    // The cursor the game itself last chose before we covered it - possibly
+    // none at all, which is how the game hides the pointer in Tab camera view.
+    static HCURSOR s_gameCursor = nullptr;
 
     if (uMsg == WM_SETCURSOR) {
         InterlockedIncrement(&s_setCursorMessages);
-        bool stalled = (FreezeWatchdog::Get().GetState() == WatchdogState::Stalled);
-        HCURSOR busyCursor = GetBusyCursor();
+        const bool stalled = (FreezeWatchdog::Get().GetState() == WatchdogState::Stalled);
+        // If resource 103 failed to load this is null, and we deliberately do
+        // NOT fall back to a generic Windows cursor (IDC_WAIT and friends):
+        // players should never see a plain Windows cursor for a sim stall.
+        const HCURSOR busyCursor = GetBusyCursor();
 
-        if (stalled) {
-            if (busyCursor) {
-                if (!s_cursorAppliedThisStall) {
-                    SetCursor(busyCursor);
-                    InterlockedIncrement(&s_cursorSwaps);
-                    s_cursorAppliedThisStall = true;
+        if (!stalled || !busyCursor) {
+            const LRESULT gameResult = CallWindowProc(Get().m_originalWndProc, hWnd, uMsg, wParam, lParam);
+            if (s_holdingBusyCursor) {
+                // The stall just ended (the watchdog posts a WM_SETCURSOR on
+                // every transition, so this runs even with the mouse still).
+                // If the game just picked a cursor, that's the right one. If
+                // it left the spinner in place, put back what it had before -
+                // in Tab view that is no cursor, so the pointer vanishes again.
+                s_holdingBusyCursor = false;
+                if (busyCursor && GetCursor() == busyCursor) {
+                    SetCursor(s_gameCursor);
                 }
-                // Return TRUE on EVERY WM_SETCURSOR while stalled - not just
-                // the edge - so the game's own WndProc (or another mod's
-                // subclass further down the chain) never gets a chance to
-                // repaint its own cursor over ours for the rest of the stall.
-                return TRUE;
             }
-            // Resource 103 failed to load - deliberately do NOT fall back to
-            // any generic Windows cursor (IDC_APPSTARTING, IDC_WAIT, or
-            // otherwise). Players must never see a plain Windows cursor for
-            // a mere sim stall. Fall through instead.
-        } else {
-            s_cursorAppliedThisStall = false;
+            return gameResult;
         }
+
+        // Spinner already showing: claim the message and do nothing else.
+        // SetCursor restarts an .ani from frame 0 even with the same handle,
+        // so calling it on every mouse move makes the spinner stutter. And
+        // returning TRUE keeps the game from painting its own cursor over it.
+        if (s_holdingBusyCursor && BusyCursorOnScreen(busyCursor)) {
+            return TRUE;
+        }
+
+        // Either the stall has just started, or something replaced the
+        // spinner since we set it - the pointer visited another window
+        // (borderless + alt-tab) and came back with that window's arrow, or
+        // the game set a cursor of its own. Note what the game last chose so
+        // it can be handed back, then show the spinner over it. That includes
+        // a hidden cursor: in Tab view a freeze is just as confusing, and the
+        // spinner is the only sign of it.
+        const HCURSOR current = GetCursor();
+        if (current != busyCursor) {
+            s_gameCursor = current;
+        }
+        SetCursor(busyCursor);
+        InterlockedIncrement(&s_cursorSwaps);
+        s_holdingBusyCursor = true;
+        return TRUE;
     }
 
-    // WM_ACTIVATE/WM_ACTIVATEAPP are inherently edge-triggered by Windows
-    // itself (they only fire on an actual focus transition), so it's safe
-    // to call SetCursor() here unconditionally without reintroducing the
-    // animation-restart problem above. This fixes a real bug found while
-    // building the S3MM version of this same feature: focus-out during a
-    // stall, then focus back in, used to leave the plain Windows arrow
-    // showing until the sim heartbeat resumed, because nothing re-asserted
-    // the busy cursor on the way back in - vanilla TS3 restores its own
-    // custom cursor immediately on refocus even while its own thread is
-    // busy, so this matches that expectation instead of a jarring
-    // regression from it.
+    // Focus coming back mid-stall. The game's own activation handling may set
+    // its cursor, so rather than set ours first and have it overwritten, post
+    // a WM_SETCURSOR that runs after the game is done and lets the check
+    // above decide.
     if ((uMsg == WM_ACTIVATE && LOWORD(wParam) != WA_INACTIVE) ||
         (uMsg == WM_ACTIVATEAPP && wParam != FALSE)) {
-        bool stalled = (FreezeWatchdog::Get().GetState() == WatchdogState::Stalled);
-        HCURSOR busyCursor = GetBusyCursor();
-        if (stalled && busyCursor) {
-            SetCursor(busyCursor);
-            InterlockedIncrement(&s_cursorSwaps);
-            s_cursorAppliedThisStall = true;
+        if (FreezeWatchdog::Get().GetState() == WatchdogState::Stalled) {
+            Get().NudgeCursor();
         }
-        // Does NOT return - activation still needs to reach the game's own
-        // WndProc (and any other mod further down the subclass chain).
     }
 
     return CallWindowProc(Get().m_originalWndProc, hWnd, uMsg, wParam, lParam);
 }
-
 } // namespace S3FC

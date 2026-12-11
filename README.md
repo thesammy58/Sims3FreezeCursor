@@ -125,6 +125,13 @@ which is the encryption, not a result.
   delivers that message when the pointer moves, so the watchdog posts one
   itself on each state change - otherwise a stall that began while you sat
   still would show nothing until you happened to move the mouse.
+- The spinner shows even where the game normally hides the cursor (Tab
+  camera view, for instance). When the stall ends the game's own cursor
+  comes back - so in Tab view, no cursor at all.
+- If the spinner gets replaced mid-stall - the pointer visits another
+  window and comes back with that window's arrow - the next
+  `WM_SETCURSOR` notices the cursor on screen isn't the spinner and puts
+  it back.
 - The game's window is found via `EnumWindows`, not through any D3D9 hook -
   this mod never touches D3D9 at all.
 
